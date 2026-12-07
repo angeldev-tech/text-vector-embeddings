@@ -10,6 +10,7 @@ import { findEditDistance } from "../utils/string-similarity";
 
 export interface IssueGraphqlResponse {
   node: {
+    id?: string;
     title: string;
     number: number;
     url: string;
@@ -79,19 +80,54 @@ export async function issueDedupe(context: Context<"issues.opened" | "issues.edi
       const outputBody = updatedBody || cleanedIssueBody;
       const nextBody = updateComment ? appendPluginUpdateComment(outputBody, updateComment) : outputBody;
       const isBodyUnchanged = normalizeWhitespace(originalIssue.body ?? "") === normalizeWhitespace(nextBody);
-      const shouldClose = originalIssue.state !== "closed" || originalIssue.state_reason !== "not_planned";
+      const currentStateReason: string | null | undefined = originalIssue.state_reason;
+      const shouldClose = originalIssue.state !== "closed" || currentStateReason !== "duplicate";
       if (isBodyUnchanged && !shouldClose) {
         logger.info("Issue body unchanged after dedupe match update", { issueNumber: originalIssue.number });
         return;
       }
-      await octokit.rest.issues.update({
-        owner: payload.repository.owner.login,
-        repo: payload.repository.name,
-        issue_number: originalIssue.number,
-        body: nextBody,
-        state: "closed",
-        state_reason: "not_planned",
-      });
+      const canonicalIssue = [...matchIssues].sort((a, b) => parseFloat(b.similarity) - parseFloat(a.similarity))[0];
+      const duplicateIssueNodeId = canonicalIssue?.node?.id;
+
+      if (!isBodyUnchanged) {
+        await octokit.rest.issues.update({
+          owner: payload.repository.owner.login,
+          repo: payload.repository.name,
+          issue_number: originalIssue.number,
+          body: nextBody,
+        });
+      }
+
+      if (shouldClose) {
+        if (originalIssue.node_id && duplicateIssueNodeId) {
+          await octokit.graphql(
+            /* GraphQL */
+            `
+              mutation ($issueId: ID!, $duplicateIssueId: ID!) {
+                closeIssue(input: { issueId: $issueId, stateReason: DUPLICATE, duplicateIssueId: $duplicateIssueId }) {
+                  issue {
+                    id
+                    state
+                    stateReason
+                  }
+                }
+              }
+            `,
+            {
+              issueId: originalIssue.node_id,
+              duplicateIssueId: duplicateIssueNodeId,
+            }
+          );
+        } else {
+          await octokit.rest.issues.update({
+            owner: payload.repository.owner.login,
+            repo: payload.repository.name,
+            issue_number: originalIssue.number,
+            state: "closed",
+            state_reason: "duplicate" as unknown as "not_planned",
+          });
+        }
+      }
       return;
     }
     if (processedIssues.length > 0) {
@@ -261,11 +297,12 @@ async function handleMatchIssuesComment(
   if (!issueBody) {
     return;
   }
+  const cleanedBody = issueBody.replace(/\n*>\s*\[!CAUTION\]\n>\s*This issue may be a duplicate of the following issues:\n(?:>\s*-.*\n?)*/g, "");
   // Find existing footnotes in the body
   const footnoteRegex = /\[\^(\d+)\^\]/g;
-  const existingFootnotes = issueBody.match(footnoteRegex) || [];
+  const existingFootnotes = cleanedBody.match(footnoteRegex) || [];
   // Find the index with respect to the issue body string where the footnotes start if they exist
-  const footnoteIndex = existingFootnotes[0] ? issueBody.indexOf(existingFootnotes[0]) : issueBody.length;
+  const footnoteIndex = existingFootnotes[0] ? cleanedBody.indexOf(existingFootnotes[0]) : cleanedBody.length;
   let resultBuilder = "\n\n>[!CAUTION]\n> This issue may be a duplicate of the following issues:\n";
   // Sort relevant issues by similarity in descending order
   relevantIssues.sort((a, b) => parseFloat(b.similarity) - parseFloat(a.similarity));
@@ -276,7 +313,7 @@ async function handleMatchIssuesComment(
   });
   // Insert the resultBuilder into the issue body
   // Update the issue with the modified body
-  return issueBody.slice(0, footnoteIndex) + resultBuilder + issueBody.slice(footnoteIndex);
+  return cleanedBody.slice(0, footnoteIndex) + resultBuilder + cleanedBody.slice(footnoteIndex);
 }
 
 // Process similar issues and return the list of similar issues with their similarity scores
@@ -290,6 +327,7 @@ export async function processSimilarIssues(similarIssues: IssueSimilaritySearchR
             query ($issueNodeId: ID!) {
               node(id: $issueNodeId) {
                 ... on Issue {
+                  id
                   title
                   url
                   number
@@ -306,6 +344,9 @@ export async function processSimilarIssues(similarIssues: IssueSimilaritySearchR
           `,
           { issueNodeId: issue.issue_id }
         );
+        if (issueUrl?.node && !issueUrl.node.id) {
+          issueUrl.node.id = issue.issue_id;
+        }
         issueUrl.similarity = Math.round(issue.similarity * 100).toString();
         const similarBody = stripHtmlComments(issueUrl.node.body);
         issueUrl.mostSimilarSentence = findMostSimilarSentence(issueBody, similarBody, context);
