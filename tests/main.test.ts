@@ -229,20 +229,45 @@ describe("Plugin tests", () => {
     context2.adapters.supabase.issue.findSimilarIssues = mock().mockResolvedValue([
       { issue_id: "match1", similarity: 0.96 },
     ] as unknown as IssueSimilaritySearchResult[]);
-    context2.octokit.graphql = mock().mockResolvedValue({
-      node: {
-        title: STRINGS.SIMILAR_ISSUE,
-        url: STRINGS.ISSUE_URL,
-        number: 3,
-        lastEditedAt: "2020-01-12T17:52:02Z",
-        body: matchThresholdIssue1.issue_body,
-        repository: {
-          name: STRINGS.TEST_REPO,
-          owner: {
-            login: STRINGS.USER_1,
+    const graphqlCalls: Array<{ query: string; variables?: Record<string, unknown> }> = [];
+    context2.octokit.graphql = mock(async (query: string, variables?: Record<string, unknown>) => {
+      graphqlCalls.push({ query, variables });
+      if (query.includes("closeIssue")) {
+        db.issue.update({
+          where: {
+            number: { equals: 4 },
+          },
+          data: {
+            state: "closed",
+            state_reason: "duplicate",
+          },
+        });
+        return {
+          closeIssue: {
+            issue: {
+              id: "match2",
+              state: "CLOSED",
+              stateReason: "DUPLICATE",
+            },
+          },
+        };
+      }
+      return {
+        node: {
+          id: "match1",
+          title: STRINGS.SIMILAR_ISSUE,
+          url: STRINGS.ISSUE_URL,
+          number: 3,
+          lastEditedAt: "2020-01-12T17:52:02Z",
+          body: matchThresholdIssue1.issue_body,
+          repository: {
+            name: STRINGS.TEST_REPO,
+            owner: {
+              login: STRINGS.USER_1,
+            },
           },
         },
-      },
+      };
     }) as unknown as typeof context2.octokit.graphql;
 
     context2.adapters.supabase.issue.createIssue = mock(async () => {
@@ -278,10 +303,55 @@ describe("Plugin tests", () => {
     await runPlugin(context2);
     const issue = db.issue.findFirst({ where: { number: { equals: 4 } } }) as unknown as Context["payload"]["issue"];
     expect(issue.state).toBe("closed");
-    expect(issue.state_reason).toBe("not_planned");
+    expect(issue.state_reason).toBe("duplicate");
     expect(issue.body).toContain(">[!CAUTION]");
     expect(issue.body).toContain("This issue may be a duplicate of the following issues:");
     expect(issue.body).toContain(`- [${STRINGS.SIMILAR_ISSUE}](${STRINGS.ISSUE_URL})`);
+    const closeCall = graphqlCalls.find((call) => call.query.includes("closeIssue"));
+    expect(closeCall?.variables).toEqual({
+      issueId: "match2",
+      duplicateIssueId: "match1",
+    });
+  });
+
+  it("When an issue is already closed as duplicate with matching body, it should not re-close or update the issue", async () => {
+    const [matchThresholdIssue1, matchThresholdIssue2] = fetchSimilarIssues("match_threshold_95");
+    createIssue(matchThresholdIssue1.issue_body, "match1", matchThresholdIssue1.title, 3, { login: "test", id: 1 }, "open", null, STRINGS.TEST_REPO, STRINGS.USER_1);
+
+    const existingDuplicateBody = `${matchThresholdIssue2.issue_body}\n\n>[!CAUTION]\n> This issue may be a duplicate of the following issues:\n> - [${STRINGS.SIMILAR_ISSUE}](https://www.github.com/ubiquity/test-repo/issues/3#3)\n`;
+    const { context } = createContextIssues(existingDuplicateBody, "match2", 4, matchThresholdIssue2.title, { login: "test", id: 1 }, "closed", "duplicate");
+    context.eventName = ISSUES_EDITED_EVENT_NAME;
+    context.adapters.supabase.issue.findSimilarIssues = mock().mockResolvedValue([
+      { issue_id: "match1", similarity: 0.96 },
+    ] as unknown as IssueSimilaritySearchResult[]);
+
+    const graphqlCalls: Array<{ query: string; variables?: Record<string, unknown> }> = [];
+    context.octokit.graphql = mock(async (query: string, variables?: Record<string, unknown>) => {
+      graphqlCalls.push({ query, variables });
+      return {
+        node: {
+          id: "match1",
+          title: STRINGS.SIMILAR_ISSUE,
+          url: "https://github.com/ubiquity/test-repo/issues/3",
+          number: 3,
+          lastEditedAt: "2020-01-12T17:52:02Z",
+          body: matchThresholdIssue1.issue_body,
+          repository: {
+            name: STRINGS.TEST_REPO,
+            owner: {
+              login: STRINGS.USER_1,
+            },
+          },
+        },
+      };
+    }) as unknown as typeof context.octokit.graphql;
+
+    const updateSpy = mock(async () => {});
+    context.octokit.rest.issues.update = updateSpy as unknown as typeof octokit.rest.issues.update;
+
+    await runPlugin(context);
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(graphqlCalls.some((call) => call.query.includes("closeIssue"))).toBe(false);
   });
 
   it("When issue matching is triggered, it should suggest contributors based on similarity", async () => {
